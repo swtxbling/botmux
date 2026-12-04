@@ -203,6 +203,7 @@ import {
   resolveMcpHostDeliveryLinkRefsFromWorker,
 } from './link-ref-ipc.js';
 import { cleanupSessionTempDirAfterExit } from './session-temp.js';
+import { cleanupRegisteredTempDirsForSession } from './session-temp-cleanup.js';
 import { removeSessionMcpGatewayDir } from './plugins/mcp/socket-dir.js';
 import { resolveFeedbackPolicyForDelivery, resolveFeedbackTeamId } from '../services/feedback-policy-resolver.js';
 import { materializeFeedbackPolicyForDelivery } from '../services/feedback-reviewer-delivery.js';
@@ -10759,7 +10760,32 @@ export async function closeSession(
       if (findActiveBySessionId(sessionId)) return false;
       if (retiringWorkersForSession(sessionId).some(worker => worker !== closingWorker)) return false;
       return sessionStore.getOwnedSession(sessionId)?.status === 'closed';
-    }, () => removeSessionMcpGatewayDir(sessionId, config.session.dataDir));
+    }, () => {
+      removeSessionMcpGatewayDir(sessionId, config.session.dataDir);
+      let activeSessionDirs: string[] = [];
+      try {
+        activeSessionDirs = [...sessionStore.listActiveSessionWorkingDirsAcrossStores(config.session.dataDir)];
+      } catch {
+        // If cross-bot stores are transiently unreadable, skip registered temp cleanup (fail-closed).
+        return;
+      }
+      const extraProtectedPaths: string[] = [];
+      for (const bot of getAllBots()) {
+        if (bot.config.workingDir) extraProtectedPaths.push(bot.config.workingDir);
+        for (const d of bot.config.workingDirs ?? []) extraProtectedPaths.push(d);
+        if (bot.config.defaultWorkingDir) extraProtectedPaths.push(bot.config.defaultWorkingDir);
+      }
+      void cleanupRegisteredTempDirsForSession(config.session.dataDir, sessionId, {
+        exitKind: 'normal',
+        activeSessionDirs,
+        extraProtectedPaths,
+      }).catch((error) => {
+        logger.warn(
+          `[${sessionId.slice(0, 8)}] failed to clean registered temp dirs: `
+          + `${error instanceof Error ? error.message : String(error)}`,
+        );
+      });
+    });
   }
   const runClosedLifecycle = async (workerExitProven: boolean): Promise<void> => {
     if (!closedSnapshot || !callbacks?.onSessionClosed) return;

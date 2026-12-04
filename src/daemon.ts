@@ -52,6 +52,7 @@ import {
 import {
   globalConfigPath,
   readGlobalConfig,
+  readOrphanTempSweepConfig,
   repoPickerScanOptions,
   isMultiTopicOrchestrationEnabled,
   isDispatchTaskTreeCardEnabled,
@@ -180,6 +181,7 @@ import {
 } from './services/durable-config-mutation.js';
 import { closeResidualIsLocal, describeCloseResidual } from './core/close-residual.js';
 import { createSessionRuntimeSweeper } from './core/session-runtime-sweep.js';
+import { createOrphanTempSweeper } from './core/session-temp-cleanup.js';
 import {
   durableDirectSessionControlEvent,
   durableLarkSessionControlPartitionPrefix,
@@ -34761,6 +34763,44 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   const sessionRuntimeSweepTimer = setInterval(() => { void sweepSessionRuntimeDirs(); }, 30 * 60_000);
   sessionRuntimeSweepTimer.unref?.();
   void sweepSessionRuntimeDirs();
+  // Opt-in fallback sweep for orphaned `/tmp/botmux-*` dirs (>24h, unoccupied,
+  // terminal task). Independent switch: OFF by default, and dry-run by default
+  // when enabled (`orphanTempSweep` in config.json or BOTMUX_ORPHAN_TEMP_SWEEP_*).
+  const sweepOrphanTempDirs = createOrphanTempSweeper({
+    dataDir: config.session.dataDir,
+    ownActiveSessionIds: () => [...activeSessions.values()].map(ds => ds.session.sessionId),
+    ownActiveWorkingDirs: () => [...activeSessions.values()]
+      .map(ds => ds.session.workingDir)
+      .filter((dir): dir is string => typeof dir === 'string' && dir.length > 0),
+    extraProtectedPaths: () => {
+      const dirs: string[] = [];
+      for (const bot of getAllBots()) {
+        if (bot.config.workingDir) dirs.push(bot.config.workingDir);
+        for (const d of bot.config.workingDirs ?? []) dirs.push(d);
+        if (bot.config.defaultWorkingDir) dirs.push(bot.config.defaultWorkingDir);
+      }
+      return dirs;
+    },
+    log: { info: message => logger.info(message), warn: message => logger.warn(message) },
+  });
+  let lastOrphanTempSweepAt = 0;
+  const runOrphanTempSweepIfDue = () => {
+    const sweepCfg = readOrphanTempSweepConfig();
+    if (!sweepCfg.enabled) return;
+    const intervalMs = sweepCfg.intervalMinutes * 60_000;
+    const now = Date.now();
+    if (lastOrphanTempSweepAt > 0 && now - lastOrphanTempSweepAt < intervalMs) return;
+    lastOrphanTempSweepAt = now;
+    void sweepOrphanTempDirs().then((res) => {
+      if (!res.ran && res.enabled) {
+        // Transient store unavailability: allow retry on the next 5-minute tick.
+        lastOrphanTempSweepAt = 0;
+      }
+    });
+  };
+  const orphanTempSweepTimer = setInterval(runOrphanTempSweepIfDue, 5 * 60_000);
+  orphanTempSweepTimer.unref?.();
+  runOrphanTempSweepIfDue();
   // A turn mints its bytedcli identity once, but ByteCloud JWTs live ~2h; keep
   // long-running turns (nightly jobs, backfills) on fresh tokens of the same person.
   const bytedcliRenewalTimer = setInterval(() => {
@@ -35340,6 +35380,8 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     clearInterval(idleWorkerSweepTimer);
     clearInterval(sessionOwnerReminderTimer);
     clearInterval(grantExpirySweepTimer);
+    clearInterval(sessionRuntimeSweepTimer);
+    clearInterval(orphanTempSweepTimer);
     clearInterval(bytedcliRenewalTimer);
     if (memoryDiagnostics) clearInterval(memoryDiagnostics);
     // Keep the occupancy lease for the whole teardown: workers still settle
@@ -35609,6 +35651,8 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     clearInterval(idleWorkerSweepTimer);
     clearInterval(sessionOwnerReminderTimer);
     clearInterval(grantExpirySweepTimer);
+    clearInterval(sessionRuntimeSweepTimer);
+    clearInterval(orphanTempSweepTimer);
     clearInterval(bytedcliRenewalTimer);
     clearInterval(docCommentPollTimer);
     if (memoryDiagnostics) clearInterval(memoryDiagnostics);

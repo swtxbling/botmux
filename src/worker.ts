@@ -109,6 +109,11 @@ import { CodexAppEngineRootWaitCancelled, parseCodexAppEngineIdentityClaim, veri
 import { cliSurvivesWorkerExit, handsCliPidMarkerToSuccessor } from './core/cli-pid-marker-handoff.js';
 import { assertWorkingDirStaysInRoleLibrary, roleLibraryRoot, roleLibrarySubtree } from './core/role-library.js';
 import { applySessionTempEnv, ensureSessionTempDir } from './core/session-temp.js';
+import {
+  resolveActiveSessionDirsFailClosed,
+  SessionTempDirTracker,
+  type TempDirExitKind,
+} from './core/session-temp-cleanup.js';
 // Central no-transport predicate. Aliased because a local `const larkTransportEnabled`
 // (the role-library gate) already binds that name in one function scope.
 import { larkTransportEnabled as sessionLarkTransportEnabled } from './core/types.js';
@@ -1949,6 +1954,8 @@ let sandboxPolicyCapability: string | null = null;
 let readIsolationOriginCapabilityFile: string | null = null;
 let readIsolationOriginChannelId: string | null = null;
 let sandboxTeardownDone = false;                     // guards the exit-time best-effort teardown from double-running / running on suspend-for-resume
+const inheritedWorkerTempRoot = tmpdir();
+let sessionTempTracker: SessionTempDirTracker | null = null;
 let sessionMcpGatewayHost: SessionMcpGatewayHost | null = null;
 const pendingPluginResultDeliveries = new Map<string, {
   resolve: (value: { messageIds: string[] }) => void;
@@ -21725,6 +21732,14 @@ async function spawnCli(
   backgroundWaitTasks = 0;
   const isolationRuntimeDataDir = process.env.SESSION_DATA_DIR
     ?? join(homedir(), '.botmux', 'data');
+  if (!sessionTempTracker || sessionTempTracker.sessionId !== cfg.sessionId) {
+    sessionTempTracker = new SessionTempDirTracker({
+      sessionId: cfg.sessionId,
+      dataDir: isolationRuntimeDataDir,
+      pid: process.pid,
+      allowedTempRoots: [inheritedWorkerTempRoot, ...(process.platform === 'win32' ? [] : ['/tmp', '/private/tmp'])],
+    });
+  }
   const sessionScratchDir = ensureSessionTempDir(isolationRuntimeDataDir, cfg.sessionId);
   // A worker owns exactly one logical session. Pin its own os.tmpdir() before
   // constructing any backend so FIFOs, launch configs and CLI descendants all
@@ -31116,6 +31131,14 @@ process.on('message', async (raw: unknown) => {
       initialInputOwnershipPending = !!msg.prompt;
       activeRestartAttemptId = msg.restartAttemptId;
       sessionId = msg.sessionId;
+      if (!sessionTempTracker || sessionTempTracker.sessionId !== msg.sessionId) {
+        sessionTempTracker = new SessionTempDirTracker({
+          sessionId: msg.sessionId,
+          dataDir: process.env.SESSION_DATA_DIR ?? join(homedir(), '.botmux', 'data'),
+          pid: process.pid,
+          allowedTempRoots: [inheritedWorkerTempRoot, ...(process.platform === 'win32' ? [] : ['/tmp', '/private/tmp'])],
+        });
+      }
       initializeFinalOutputHandoff(msg);
       applyInitFinalOutputBackpressure(msg, ordinaryImTurnId);
       // Dashboard grants stay per-boot, while the Lark-card capability is
@@ -32767,12 +32790,14 @@ process.on('message', async (raw: unknown) => {
       // clean.
       clearSendMarkers();
       clearBridgeTurnJournalFile();
+      await runWorkerSessionTempCleanup('normal');
       cleanup();
       process.exit(0);
     }
 
     case 'detach_for_transfer': {
       log('Transfer detach requested');
+      sessionTempTracker?.disarm();
       stopScreenshotLoop();
       // Transfer keeps the logical session alive. The daemon starts its
       // replacement on the new routing anchor only after this worker ACKs the
@@ -32877,6 +32902,7 @@ process.on('message', async (raw: unknown) => {
       backend?.commitShutdownDetach?.();
       intentionalRestartBackend = backend;
       stopScreenshotLoop();
+      sessionTempTracker?.disarm();
       killCli();
       cleanup();
       process.exit(0);
@@ -32944,6 +32970,7 @@ process.on('message', async (raw: unknown) => {
       killCli();
       clearSendMarkers();
       clearBridgeTurnJournalFile();
+      await runWorkerSessionTempCleanup('normal');
       cleanup();
       process.exit(0);
     }
@@ -33050,6 +33077,7 @@ process.on('message', async (raw: unknown) => {
       if (sandboxStopWatcher) { try { sandboxStopWatcher(); } catch { /* */ } sandboxStopWatcher = null; }
       sandboxCleanup = null;           // drop the ref WITHOUT calling it (keep the tree)
       sandboxTeardownDone = true;      // make the process.on('exit') hook a no-op
+      sessionTempTracker?.disarm();
       cleanup();
       process.exit(0);
     }
@@ -33058,6 +33086,58 @@ process.on('message', async (raw: unknown) => {
 
 // 预加载层会在正式处理器注册前暂存冷启动消息；现在按到达顺序交还。
 (process as NodeJS.EventEmitter).emit(WORKER_IPC_HANDLER_READY_EVENT);
+
+function shouldPreserveTempDirsOnWorkerExit(): boolean {
+  return sandboxTreeOutlivesWorker
+    || cliOutlivesWorker
+    || isRemoteBackendType(effectiveBackendType)
+    || Boolean(lastInitConfig?.existingAppServerEndpoint);
+}
+
+function collectWorkerActiveSessionDirs(exitKind: TempDirExitKind): string[] | null {
+  const resolved = resolveActiveSessionDirsFailClosed(sessionTempTracker?.dataDir);
+  if (!resolved.ok) {
+    log(`Session temp dir cleanup (${exitKind}) skipped (fail-closed): ${resolved.error}`);
+    return null;
+  }
+  const dirs = new Set(resolved.dirs);
+  if (exitKind !== 'normal' && lastInitConfig?.workingDir) {
+    dirs.add(lastInitConfig.workingDir);
+  }
+  return [...dirs];
+}
+
+async function runWorkerSessionTempCleanup(exitKind: TempDirExitKind): Promise<void> {
+  if (!sessionTempTracker || sessionTempTracker.isDisarmed()) return;
+  const activeSessionDirs = collectWorkerActiveSessionDirs(exitKind);
+  if (!activeSessionDirs) return;
+  try {
+    const results = await sessionTempTracker.cleanup(exitKind, { activeSessionDirs });
+    const removed = results.filter(r => r.action === 'removed').length;
+    const skipped = results.filter(r => r.action === 'skipped').length;
+    if (removed > 0 || skipped > 0) {
+      log(`Session temp dir cleanup (${exitKind}): removed=${removed} skipped=${skipped}`);
+    }
+  } catch (err) {
+    log(`Session temp dir cleanup (${exitKind}) failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+function runWorkerSessionTempCleanupSync(exitKind: TempDirExitKind): void {
+  if (!sessionTempTracker || sessionTempTracker.isDisarmed()) return;
+  const activeSessionDirs = collectWorkerActiveSessionDirs(exitKind);
+  if (!activeSessionDirs) return;
+  try {
+    const results = sessionTempTracker.cleanupSync(exitKind, { activeSessionDirs });
+    const removed = results.filter(r => r.action === 'removed').length;
+    const skipped = results.filter(r => r.action === 'skipped').length;
+    if (removed > 0 || skipped > 0) {
+      log(`Session temp dir cleanup (${exitKind}): removed=${removed} skipped=${skipped}`);
+    }
+  } catch (err) {
+    log(`Session temp dir cleanup (${exitKind}) failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
 
 // ─── Cleanup ─────────────────────────────────────────────────────────────────
 
@@ -33111,6 +33191,7 @@ function shutdownWorkerForParentExit(reason: string): void {
       log(`Preserving the sandbox relay outbox for the surviving remote TUI during ${reason}`);
       sandboxCleanup = null;
     }
+    sessionTempTracker?.disarm();
     cleanup();
     process.exit(0);
     return;
@@ -33141,7 +33222,16 @@ function shutdownWorkerForParentExit(reason: string): void {
   if (preserveCliPidMarker && currentBotmuxTurnId) {
     log(`Leaving executing turn ${currentBotmuxTurnId.slice(0, 12)} in the CLI PID marker for the successor worker (${reason})`);
   }
+  // Capture before killCli(), which resets cliOutlivesWorker = false.
+  const preserveTempDirsForSurvivingSession = preserveSandbox || shouldPreserveTempDirsOnWorkerExit();
+  if (preserveTempDirsForSurvivingSession) {
+    sessionTempTracker?.disarm();
+  }
   killCli({ preserveSandbox, preserveCliPidMarker });
+  if (!preserveTempDirsForSurvivingSession) {
+    const exitKind: TempDirExitKind = reason === 'SIGINT' ? 'SIGINT' : reason === 'SIGTERM' ? 'SIGTERM' : 'abnormal';
+    runWorkerSessionTempCleanupSync(exitKind);
+  }
   cleanup();
   process.exit(0);
 }
@@ -33213,6 +33303,9 @@ process.on('exit', () => {
   }
   stopNativeSessionTitleSync();
   teardownSandboxBestEffort();
+  if (!shouldPreserveTempDirsOnWorkerExit()) {
+    runWorkerSessionTempCleanupSync('abnormal');
+  }
   stopCodexRpcEngine();
 });
 let workerFatalReported = false;
@@ -33239,6 +33332,9 @@ process.on('uncaughtException', (err: NodeJS.ErrnoException) => {
     try { log(`Uncaught exception — tearing down sandbox before exit: ${err?.stack ?? err}`); } catch { /* */ }
     await reportWorkerFatal('Uncaught exception', err);
     teardownSandboxBestEffort();
+    if (!shouldPreserveTempDirsOnWorkerExit()) {
+      await runWorkerSessionTempCleanup('abnormal');
+    }
     try { cleanup(); } catch { /* */ }
     process.exit(1);
   })();
@@ -33249,6 +33345,9 @@ process.on('unhandledRejection', (reason: any) => {
     try { log(`Unhandled rejection — tearing down sandbox before exit: ${reason?.stack ?? reason}`); } catch { /* */ }
     await reportWorkerFatal('Unhandled rejection', reason);
     teardownSandboxBestEffort();
+    if (!shouldPreserveTempDirsOnWorkerExit()) {
+      await runWorkerSessionTempCleanup('abnormal');
+    }
     try { cleanup(); } catch { /* */ }
     process.exit(1);
   })();

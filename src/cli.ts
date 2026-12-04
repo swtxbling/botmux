@@ -20827,6 +20827,11 @@ switch (command) {
     }
     break;
   }
+  case 'temp-dir': {
+    const { runTempDirCommand } = await import('./cli/temp-dir.js');
+    process.exitCode = await runTempDirCommand(process.argv.slice(3));
+    break;
+  }
   default:
     if (!await runPluginCommandByName(command, process.argv.slice(3))) showHelp();
     break;

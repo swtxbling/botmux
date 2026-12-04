@@ -6070,6 +6070,42 @@ export function listActiveSessionIdsAcrossStores(
 }
 
 /**
+ * Fail-closed snapshot of every active session's `working_dir` across all bot
+ * stores under `dataDir`. Uses the exact same completeness guards as
+ * {@link listActiveSessionIdsAcrossStores}: any unreadable or unmigrated store
+ * throws so destructive callers skip their round rather than touching an active
+ * session's directory.
+ */
+export function listActiveSessionWorkingDirsAcrossStores(
+  dataDir: string = config.session.dataDir,
+  opts: { knownAppIds?: () => ReadonlySet<string> } = {},
+): Set<string> {
+  const refs = listStoreRefs(dataDir, { strict: true });
+  const unmigrated = listUnmigratedAppIds(dataDir, { strict: true });
+  if (unmigrated.length > 0) {
+    const known = (opts.knownAppIds ?? (() => knownBotAppIds({ dataDir, strict: true })))();
+    const pending = unmigrated.filter(appId => known.has(appId));
+    if (pending.length > 0) {
+      throw new SessionStoreUnmigratedError(`Unmigrated session stores: ${pending.join(', ')}`);
+    }
+  }
+  const dirs = new Set<string>();
+  for (const ref of refs) {
+    const db = openDbForRead(ref.path);
+    try {
+      const rows = db.prepare("SELECT working_dir FROM sessions WHERE status = 'active' AND working_dir != ''").all() as { working_dir: string }[];
+      for (const r of rows) {
+        const trimmed = r.working_dir?.trim();
+        if (trimmed) dirs.add(trimmed);
+      }
+    } finally {
+      db.close();
+    }
+  }
+  return dirs;
+}
+
+/**
  * Unlocked point-read of one row straight from disk, bypassing this process's
  * in-memory cache. Atomic publication keeps each store self-consistent, so
  * this never blocks on (or throws from) the store lock — safe on hot paths

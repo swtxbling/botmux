@@ -228,6 +228,29 @@ export interface SessionCleanupGlobalConfig {
   intervalMinutes?: number;
 }
 
+export const ORPHAN_TEMP_SWEEP_DEFAULT_MIN_AGE_HOURS = 24;
+export const ORPHAN_TEMP_SWEEP_MIN_AGE_HOURS = 1;
+export const ORPHAN_TEMP_SWEEP_DEFAULT_INTERVAL_MINUTES = 60;
+export const ORPHAN_TEMP_SWEEP_MIN_INTERVAL_MINUTES = 5;
+
+export interface OrphanTempSweepGlobalConfig {
+  /** 独立开关：是否开启 `/tmp/botmux-*` 孤儿临时目录定期兜底巡检。默认关闭（false）。 */
+  enabled?: boolean;
+  /** 是否只执行 dry-run（只报告命中候选与护栏跳过原因，不实际删除）。默认开启（true）。 */
+  dryRun?: boolean;
+  /** 孤儿判定最短存活小时数。缺省 24，最小 1。 */
+  minAgeHours?: number;
+  /** 巡检间隔（分钟）。缺省 60，最小 5。 */
+  intervalMinutes?: number;
+}
+
+export interface ResolvedOrphanTempSweepConfig {
+  enabled: boolean;
+  dryRun: boolean;
+  minAgeHours: number;
+  intervalMinutes: number;
+}
+
 /** Host service authority letting one bot request schedule:create for others,
  * without a human administrator driving the turn. It conveys scheduling only:
  * no personal tool credentials, no persistent run scopes. */
@@ -311,6 +334,8 @@ export interface GlobalConfig {
    *  聚合进程周期性调用与手动「清理空闲」按钮完全相同的判定/关闭逻辑
    *  （dashboard/session-cleanup.ts），无人值守地关掉空闲超过阈值的会话。 */
   sessionCleanup?: SessionCleanupGlobalConfig;
+  /** `/tmp/botmux-*` 孤儿临时目录兜底清理。独立开关、默认关闭，且开启后默认仅 dry-run。 */
+  orphanTempSweep?: OrphanTempSweepGlobalConfig;
   /** Claude Code prompt-cache defaults (TTL + idle keep-alive) for every bot.
    *  Machine-level, default OFF, managed from the Dashboard; a bot's own
    *  `promptCache` in bots.json overrides it field by field
@@ -830,6 +855,29 @@ function readSessionCleanup(raw: unknown): SessionCleanupGlobalConfig | undefine
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
+function readOrphanTempSweep(raw: unknown): OrphanTempSweepGlobalConfig | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const value = raw as Record<string, unknown>;
+  const out: OrphanTempSweepGlobalConfig = {};
+  if (typeof value.enabled === 'boolean') out.enabled = value.enabled;
+  if (typeof value.dryRun === 'boolean') out.dryRun = value.dryRun;
+  if (
+    typeof value.minAgeHours === 'number'
+    && Number.isFinite(value.minAgeHours)
+    && value.minAgeHours >= ORPHAN_TEMP_SWEEP_MIN_AGE_HOURS
+  ) {
+    out.minAgeHours = Math.floor(value.minAgeHours);
+  }
+  if (
+    typeof value.intervalMinutes === 'number'
+    && Number.isFinite(value.intervalMinutes)
+    && value.intervalMinutes >= ORPHAN_TEMP_SWEEP_MIN_INTERVAL_MINUTES
+  ) {
+    out.intervalMinutes = Math.floor(value.intervalMinutes);
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 /**
  * 只做结构层解析（是不是数组 / defaultMode 枚举 / id 是不是非空串），字段级
  * 权威校验留给 bot-registry 的严格 normalizer——它在目录被合进某个 bot 时运行，
@@ -1028,6 +1076,8 @@ export function readGlobalConfig(): GlobalConfig {
   if (hostOverloadAlert) out.hostOverloadAlert = hostOverloadAlert;
   const sessionCleanup = readSessionCleanup(raw.sessionCleanup);
   if (sessionCleanup) out.sessionCleanup = sessionCleanup;
+  const orphanTempSweep = readOrphanTempSweep(raw.orphanTempSweep);
+  if (orphanTempSweep) out.orphanTempSweep = orphanTempSweep;
   const promptCache = readPromptCacheConfig(raw.promptCache);
   if (promptCache) out.promptCache = promptCache;
   const vcMeetingAgent = readVcMeetingAgent(raw.vcMeetingAgent);
@@ -1445,6 +1495,63 @@ export function mergeMaintenanceConfig(patch: MaintenanceConfig): MaintenanceCon
     : {};
   mergeGlobalConfig({ maintenance: { ...existing, ...patch } as MaintenanceConfig });
   return readGlobalConfig().maintenance ?? {};
+}
+
+function parseEnvBoolean(raw: string | undefined): boolean | undefined {
+  if (raw == null || raw.trim() === '') return undefined;
+  const v = raw.trim().toLowerCase();
+  if (v === 'true' || v === '1' || v === 'yes' || v === 'on') return true;
+  if (v === 'false' || v === '0' || v === 'no' || v === 'off') return false;
+  return undefined;
+}
+
+function parseEnvMinInt(raw: string | undefined, min: number): number | undefined {
+  if (raw == null || raw.trim() === '') return undefined;
+  const n = Number(raw.trim());
+  if (!Number.isFinite(n) || n < min) return undefined;
+  return Math.floor(n);
+}
+
+/**
+ * Resolve the independent opt-in configuration for `/tmp/botmux-*` orphan temp
+ * directory fallback cleanup.
+ *
+ * Defaults:
+ *   - `enabled`: `false` (off unless explicitly opted in)
+ *   - `dryRun`: `true` (dry-run only unless explicitly disabled)
+ *   - `minAgeHours`: `24`
+ *   - `intervalMinutes`: `60`
+ */
+export function readOrphanTempSweepConfig(
+  env: NodeJS.ProcessEnv = process.env,
+): ResolvedOrphanTempSweepConfig {
+  const stored = readGlobalConfig().orphanTempSweep;
+  const envEnabled = parseEnvBoolean(env.BOTMUX_ORPHAN_TEMP_SWEEP_ENABLED);
+  const envDryRun = parseEnvBoolean(env.BOTMUX_ORPHAN_TEMP_SWEEP_DRY_RUN);
+  const envMinAgeHours = parseEnvMinInt(env.BOTMUX_ORPHAN_TEMP_SWEEP_MIN_AGE_HOURS, ORPHAN_TEMP_SWEEP_MIN_AGE_HOURS);
+  const envIntervalMinutes = parseEnvMinInt(env.BOTMUX_ORPHAN_TEMP_SWEEP_INTERVAL_MINUTES, ORPHAN_TEMP_SWEEP_MIN_INTERVAL_MINUTES);
+  return {
+    enabled: envEnabled !== undefined ? envEnabled : stored?.enabled === true,
+    dryRun: envDryRun !== undefined ? envDryRun : stored?.dryRun !== false,
+    minAgeHours: envMinAgeHours ?? stored?.minAgeHours ?? ORPHAN_TEMP_SWEEP_DEFAULT_MIN_AGE_HOURS,
+    intervalMinutes: envIntervalMinutes ?? stored?.intervalMinutes ?? ORPHAN_TEMP_SWEEP_DEFAULT_INTERVAL_MINUTES,
+  };
+}
+
+/** 写入孤儿临时目录清理配置，同时保留未知字段。 */
+export function writeOrphanTempSweepConfig(
+  config: OrphanTempSweepGlobalConfig,
+): OrphanTempSweepGlobalConfig {
+  const raw = readRawConfig();
+  const existing = raw.orphanTempSweep && typeof raw.orphanTempSweep === 'object' && !Array.isArray(raw.orphanTempSweep)
+    ? { ...raw.orphanTempSweep as Record<string, unknown> }
+    : {};
+  delete existing.enabled;
+  delete existing.dryRun;
+  delete existing.minAgeHours;
+  delete existing.intervalMinutes;
+  mergeGlobalConfig({ orphanTempSweep: { ...existing, ...config } as OrphanTempSweepGlobalConfig });
+  return readGlobalConfig().orphanTempSweep ?? {};
 }
 
 /** Convenience: set the global UI locale (or clear it when `null`). */
